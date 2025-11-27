@@ -40,6 +40,31 @@ A bare minimum requirement is to have at least as much free temporary space avai
 
 For example, if your database is 1.5&nbsp;GiB on disk, you must always have at least 1.5&nbsp;GiB free.
 
+## Database management UI
+
+The recorder integration provides a **Database** panel under **Settings** > **System** > **Database** that allows you to:
+
+- **View disk usage per entity** - See which entities consume the most database storage, sorted by size
+- **Exclude entities from recording** - Toggle entities on/off from recording directly in the UI without editing YAML or restarting Home Assistant
+
+![Database management panel](/images/integrations/recorder/database-panel.png)
+
+Changes made through the UI are stored separately from your YAML configuration and take effect immediately—no restart required. The UI shows both YAML-configured exclusions and UI-managed exclusions, though only UI-managed exclusions can be toggled through the interface.
+
+### UI vs YAML exclusion precedence
+
+When using both YAML configuration and the UI to manage exclusions:
+
+- **YAML exclusions are permanent**: Entities excluded via `configuration.yaml` cannot be re-enabled through the UI
+- **UI exclusions are additive**: The UI can only add exclusions, not override YAML includes
+- **Combined filter**: The effective exclusion list is the union of both YAML and UI exclusions
+
+```
+Effective exclusions = YAML excludes ∪ UI excludes
+```
+
+To remove a YAML-based exclusion, you must edit your `configuration.yaml` file and restart Home Assistant. To remove a UI-based exclusion, simply toggle the entity back on in the Database panel.
+
 ## Advanced configuration
 
 To change the defaults for the `recorder` integration in your installation, add the following to your {% term "`configuration.yaml`" %} file:
@@ -472,3 +497,137 @@ $ sudo -i -u postgres psql -c "SELECT pg_reload_conf();"
 (1 row)
 ```
 A service restart will work as well.
+
+## Troubleshooting
+
+### Large database performance
+
+For databases with more than 10 million state records, the disk usage query in the Database panel may take 30-60 seconds to complete. During this time, a loading indicator is displayed.
+
+If you experience slow queries:
+
+1. **Reduce retention period**: Lower `purge_keep_days` to keep less history
+2. **Exclude high-frequency entities**: Sensors that change frequently (like WiFi RSSI) can generate thousands of records per day
+3. **Run manual purge**: Use the `recorder.purge` action with `repack: true` to reclaim disk space
+4. **Consider external database**: For large installations, MySQL or PostgreSQL may perform better than SQLite
+
+### Disk usage not updating
+
+The disk usage statistics are calculated on-demand when you open the Database panel. To see updated statistics after excluding entities or running a purge:
+
+1. Close and reopen the Database panel
+2. Note that excluding an entity only stops *new* recordings—existing history is preserved until the next purge
+
+### Exclusions not taking effect
+
+If entity exclusions don't seem to work:
+
+1. **Check YAML conflicts**: Ensure the entity isn't in a YAML `include` list, which would override UI exclusions
+2. **Verify filter order**: Exclusions only affect new state changes, not existing history
+3. **Check storage file**: UI exclusions are stored in `.storage/recorder.exclusions`—if this file is corrupted, delete it and restart Home Assistant
+
+## WebSocket API
+
+The recorder integration provides WebSocket commands for programmatic access to database management features. All commands require administrator privileges.
+
+### Get entity disk usage
+
+Query disk usage statistics for all recorded entities.
+
+```json
+{
+  "type": "recorder/get_entity_disk_usage",
+  "id": 1,
+  "limit": 50
+}
+```
+
+Parameters:
+
+- `limit` (optional): Maximum number of entities to return. If omitted, returns all entities.
+
+Returns:
+
+```json
+{
+  "result": [
+    {
+      "entity_id": "sensor.wifi_rssi",
+      "state_count": 125000,
+      "estimated_bytes": 15000000
+    },
+    {
+      "entity_id": "sensor.temperature",
+      "state_count": 8640,
+      "estimated_bytes": 1036800
+    }
+  ]
+}
+```
+
+Results are sorted by `estimated_bytes` in descending order.
+
+### Get entity exclusions
+
+Retrieve the current list of excluded entities from both YAML configuration and UI settings.
+
+```json
+{
+  "type": "recorder/get_entity_exclusions",
+  "id": 2
+}
+```
+
+Returns:
+
+```json
+{
+  "result": {
+    "yaml_exclusions": ["sensor.date", "sun.sun"],
+    "storage_exclusions": ["sensor.wifi_rssi"],
+    "combined_exclusions": ["sensor.date", "sun.sun", "sensor.wifi_rssi"]
+  }
+}
+```
+
+- `yaml_exclusions`: Entities excluded via `configuration.yaml` (read-only)
+- `storage_exclusions`: Entities excluded via the UI (modifiable)
+- `combined_exclusions`: Effective exclusion list (union of both)
+
+### Update entity exclusions
+
+Add or remove entities from the UI-managed exclusion list.
+
+```json
+{
+  "type": "recorder/update_entity_exclusions",
+  "id": 3,
+  "add": ["sensor.wifi_rssi", "sensor.cpu_usage"],
+  "remove": ["sensor.old_entity"]
+}
+```
+
+Parameters:
+
+- `add` (optional): List of entity IDs to exclude from recording
+- `remove` (optional): List of entity IDs to resume recording
+
+Returns:
+
+```json
+{
+  "result": {
+    "success": true,
+    "storage_exclusions": ["sensor.wifi_rssi", "sensor.cpu_usage"],
+    "warnings": []
+  }
+}
+```
+
+- `success`: Whether the operation completed successfully
+- `storage_exclusions`: Updated list of UI-managed exclusions
+- `warnings`: List of warnings (e.g., entity does not exist in registry)
+
+{% note %}
+Exclusions take effect immediately for new state changes. Existing history is not deleted—use the `recorder.purge` action to remove old data.
+{% endnote %}
